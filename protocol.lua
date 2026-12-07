@@ -18,6 +18,7 @@ M.RGBCONTROLLER_UPDATELEDS    = 1050
 M.RGBCONTROLLER_UPDATEZONELEDS= 1051
 M.RGBCONTROLLER_UPDATESINGLELED=1052
 M.RGBCONTROLLER_SETCUSTOMMODE = 1100
+M.RGBCONTROLLER_UPDATEMODE    = 1101
 M.SET_CLIENT_NAME             = 50
 M.DEVICE_LIST_UPDATED         = 100
 M.REQUEST_PROTOCOL_VERSION    = 40
@@ -290,9 +291,9 @@ function M.parse_controller_data(data, protocol_version)
     -- modes
     local num_modes = read_u16("num_modes")
     result.active_mode = read_i32("active_mode")
-    for _ = 1, num_modes do
-        -- mode_name
-        read_string("mode_name")
+    for mode_index = 0, num_modes - 1 do
+        local mode_start = offset
+        local mode_name = read_string("mode_name")
         -- mode_value, mode_flags, speed_min, speed_max
         skip(4 * 4, "mode_base_fields")
         -- brightness min/max were added in protocol v3.
@@ -310,6 +311,12 @@ function M.parse_controller_data(data, protocol_version)
         -- mode colors
         local mode_num_colors = read_u16("mode_num_colors")
         skip(mode_num_colors * 4, "mode_colors")
+        if mode_name == "Direct" and not result.direct_mode then
+            result.direct_mode = {
+                index = mode_index,
+                description = string.sub(data, mode_start, offset - 1),
+            }
+        end
     end
 
     -- zones
@@ -400,6 +407,12 @@ end
 
 function M.build_set_custom_mode(dev_idx)
     return M.build_packet(dev_idx, M.RGBCONTROLLER_SETCUSTOMMODE, "")
+end
+
+function M.build_update_mode(dev_idx, mode)
+    -- SDK mode updates carry a total body size and a zero-based mode index.
+    local mode_data = M.pack_u32(mode.index) .. mode.description
+    return M.build_packet(dev_idx, M.RGBCONTROLLER_UPDATEMODE, M.pack_u32(4 + #mode_data) .. mode_data)
 end
 
 function M.build_request_rescan_devices()
