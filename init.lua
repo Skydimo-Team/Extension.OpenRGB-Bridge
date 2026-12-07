@@ -332,6 +332,21 @@ local function strip_protocol_prefix(location)
     return location:match("^%a+:%s*(.+)") or location
 end
 
+local function is_ms7d90(info)
+    return info.device_type == "motherboard"
+        and info.location:lower():match("vid_1462&pid_([%da-f]+)") == "7d90"
+end
+
+local function request_ms7d90_direct_mode(dev_idx, info)
+    if not info.direct_mode then
+        ext.warn("OpenRGB did not report a Direct mode for " .. info.name)
+        return
+    end
+    if send_packet(proto.build_update_mode(dev_idx, info.direct_mode)) then
+        ext.log("Requested OpenRGB Direct mode for " .. info.name)
+    end
+end
+
 local function make_device_path(dev_idx, info)
     if info.location ~= nil then
         local location = tostring(info.location)
@@ -717,8 +732,14 @@ sync_devices = function(allow_follow_up, prune_missing, silent)
         local entry = fetched[controller_port]
         discovered_ports[controller_port] = true
 
-        -- Best effort: ask OpenRGB to switch this controller into direct mode.
-        send_packet(proto.build_set_custom_mode(entry.dev_idx))
+        -- SetCustomMode changes OpenRGB's mode index without activating MSI's Direct mode.
+        if is_ms7d90(entry.info) then
+            if not disabled_devices[make_device_identity(entry.info)] then
+                request_ms7d90_direct_mode(entry.dev_idx, entry.info)
+            end
+        else
+            send_packet(proto.build_set_custom_mode(entry.dev_idx))
+        end
 
         -- Re-register only when topology changed; otherwise update cache in-place.
         local existing = devices[controller_port]
@@ -1040,6 +1061,9 @@ function P.on_page_message(msg)
             disabled_devices[identity] = nil
             save_disabled_devices()
             entry.disabled = nil
+            if is_ms7d90(entry.info) then
+                request_ms7d90_direct_mode(entry.dev_idx, entry.info)
+            end
             register_device(entry.dev_idx, entry.info)
         else
             -- Disable: add to disabled list, unregister
