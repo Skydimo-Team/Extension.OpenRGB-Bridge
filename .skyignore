@@ -6,6 +6,7 @@
 Thumbs.db
 *.tmp
 *.log
+tests/
 
 # Keep the built extension page only.
 page/*

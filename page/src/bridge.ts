@@ -35,7 +35,10 @@ function normalizeDevices(value: unknown): OpenRGBDevice[] {
     return !!device
       && typeof device === 'object'
       && typeof (device as OpenRGBDevice).name === 'string'
-  })
+  }).map((device) => ({
+    ...device,
+    zones: Array.isArray(device.zones) ? device.zones : [],
+  }))
 }
 
 class ExtensionBridge {

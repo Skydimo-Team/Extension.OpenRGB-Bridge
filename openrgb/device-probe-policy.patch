@@ -1,0 +1,232 @@
+--- a/ResourceManager.cpp
++++ b/ResourceManager.cpp
+@@ -25,6 +25,9 @@
+ #include "ProfileManager.h"
+ #include "LogManager.h"
+ #include "SettingsManager.h"
++#include "SkydimoProbePolicy.h"
++// This translation unit uses "slots" for DIMM slots.
++#undef slots
+ #include "NetworkClient.h"
+ #include "NetworkServer.h"
+ #include "filesystem.h"
+@@ -1078,6 +1081,7 @@
+ void ResourceManager::DetectDevicesCoroutine()
+ {
+     DetectDeviceMutex.lock();
++    SkydimoProbePolicy skydimo_policy(GetConfigurationDirectory());
+
+     hid_device_info*    current_hid_device;
+     float               percent                     = 0.0f;
+@@ -1235,7 +1239,9 @@
+         {
+             DetectionProgressChanged();
+
+-            i2c_device_detectors[i2c_detector_idx](busses);
++            skydimo_policy.Run(std::string("i2c:") + detection_string, rgb_controllers_hw, [&] {
++                i2c_device_detectors[i2c_detector_idx](busses);
++            });
+         }
+
+         /*-------------------------------------------------*\
+@@ -1308,7 +1314,9 @@
+                         DetectionProgressChanged();
+
+                         std::vector<SPDWrapper*> matching_slots = slots_with_jedec(slots, i2c_dimm_device_detectors[i2c_detector_idx].jedec_id);
+-                        i2c_dimm_device_detectors[i2c_detector_idx].function(busses[bus], matching_slots, i2c_dimm_device_detectors[i2c_detector_idx].name);
++                        skydimo_policy.Run(std::string("dimm:") + detection_string + ":" + busses[bus]->device_name, rgb_controllers_hw, [&] {
++                            i2c_dimm_device_detectors[i2c_detector_idx].function(busses[bus], matching_slots, i2c_dimm_device_detectors[i2c_detector_idx].name);
++                        });
+                     }
+
+                     LOG_TRACE("[%s] detection end", detection_string);
+@@ -1355,7 +1363,9 @@
+                    busses[bus]->pci_subsystem_vendor == i2c_pci_device_detectors[i2c_detector_idx].subven_id &&
+                    busses[bus]->pci_subsystem_device == i2c_pci_device_detectors[i2c_detector_idx].subdev_id)
+                 {
+-                    i2c_pci_device_detectors[i2c_detector_idx].function(busses[bus], i2c_pci_device_detectors[i2c_detector_idx].i2c_addr, i2c_pci_device_detectors[i2c_detector_idx].name);
++                    skydimo_policy.Run(std::string("pci:") + detection_string + ":" + busses[bus]->device_name, rgb_controllers_hw, [&] {
++                        i2c_pci_device_detectors[i2c_detector_idx].function(busses[bus], i2c_pci_device_detectors[i2c_detector_idx].i2c_addr, i2c_pci_device_detectors[i2c_detector_idx].name);
++                    });
+                 }
+             }
+         }
+@@ -1420,7 +1430,9 @@
+                     {
+                         DetectionProgressChanged();
+
+-                        detector.function(current_hid_device, hid_device_detectors[hid_detector_idx].name);
++                        skydimo_policy.Run(SkydimoProbePolicy::HidKey(current_hid_device->path), rgb_controllers_hw, [&] {
++                            detector.function(current_hid_device, detector.name);
++                        });
+
+                         LOG_TRACE("[%s] detection end", detection_string);
+                     }
+@@ -1478,7 +1490,9 @@
+                     {
+                         DetectionProgressChanged();
+
+-                        detector.function(current_hid_device, hid_device_detectors[hid_detector_idx].name);
++                        skydimo_policy.Run(SkydimoProbePolicy::HidKey(current_hid_device->path), rgb_controllers_hw, [&] {
++                            detector.function(current_hid_device, detector.name);
++                        });
+                     }
+                 }
+             }
+@@ -1511,7 +1525,9 @@
+                     {
+                         DetectionProgressChanged();
+
+-                        detector.function(default_wrapper, current_hid_device, hid_wrapped_device_detectors[hid_detector_idx].name);
++                        skydimo_policy.Run(SkydimoProbePolicy::HidKey(current_hid_device->path), rgb_controllers_hw, [&] {
++                            detector.function(default_wrapper, current_hid_device, detector.name);
++                        });
+                     }
+                 }
+             }
+@@ -1625,7 +1641,9 @@
+                     {
+                         DetectionProgressChanged();
+
+-                        detector.function(wrapper, current_hid_device, detector.name);
++                        skydimo_policy.Run(SkydimoProbePolicy::HidKey(current_hid_device->path), rgb_controllers_hw, [&] {
++                            detector.function(wrapper, current_hid_device, detector.name);
++                        });
+                     }
+                 }
+             }
+@@ -1679,7 +1697,9 @@
+         {
+             DetectionProgressChanged();
+
+-            device_detectors[detector_idx]();
++            skydimo_policy.Run(std::string("detector:") + detection_string, rgb_controllers_hw, [&] {
++                device_detectors[detector_idx]();
++            });
+         }
+
+         LOG_TRACE("[%s] detection end", detection_string);
+@@ -1696,6 +1716,7 @@
+     | Make sure that when the detection is done, progress   |
+     | bar is set to 100%                                    |
+     \*-----------------------------------------------------*/
++    skydimo_policy.Publish(true);
+     ProcessPostDetection();
+
+     DetectDeviceMutex.unlock();
+diff --git a/SkydimoProbePolicy.h b/SkydimoProbePolicy.h
+new file mode 100644
+--- /dev/null
++++ b/SkydimoProbePolicy.h
+@@ -0,0 +1,111 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++
++#include <algorithm>
++#include <cctype>
++#include <fstream>
++#include <string>
++#include <vector>
++#include <QSaveFile>
++#include "LogManager.h"
++#include "RGBController.h"
++#include "filesystem.h"
++#include <nlohmann/json.hpp>
++
++// OpenRGB's public SDK does not identify the probe that opened a controller.
++// The managed bridge exchanges probe keys through its private config directory.
++class SkydimoProbePolicy
++{
++public:
++    explicit SkydimoProbePolicy(const filesystem::path& directory)
++        : results_path(directory / "SkydimoProbes.json")
++    {
++        const auto policy_path = directory / "SkydimoProbePolicy.json";
++        managed = filesystem::exists(policy_path);
++        if(!managed)
++        {
++            return;
++        }
++
++        std::ifstream input(policy_path, std::ios::binary);
++        const auto policy = nlohmann::json::parse(input, nullptr, false);
++        valid = policy.is_object() && policy.contains("excluded") && policy["excluded"].is_object();
++        if(valid)
++        {
++            excluded = policy["excluded"];
++        }
++        else
++        {
++            LOG_ERROR("[Skydimo bridge] Invalid hardware probe policy");
++        }
++        Publish(false);
++    }
++
++    static std::string HidKey(const char* path)
++    {
++        std::string key = path ? path : "";
++#ifdef _WIN32
++        std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return std::tolower(c); });
++#endif
++        return "hid:" + key;
++    }
++
++    template<class Probe>
++    void Run(const std::string& key, const std::vector<RGBController*>& controllers, Probe&& probe)
++    {
++        if(!managed)
++        {
++            probe();
++            return;
++        }
++        if(!valid || excluded.contains(key))
++        {
++            return;
++        }
++
++        const auto before = controllers.size();
++        probe();
++        for(auto i = before; i < controllers.size(); ++i)
++        {
++            auto device = controllers[i];
++            results.push_back({
++                { "key", key },
++                { "name", device->GetName() },
++                { "vendor", device->GetVendor() },
++                { "serial", device->GetSerial() },
++                { "location", device->GetLocation() },
++            });
++        }
++    }
++
++    void Publish(bool complete) const
++    {
++        if(!managed)
++        {
++            return;
++        }
++#ifdef _WIN32
++        QSaveFile file(QString::fromStdWString(results_path.wstring()));
++#else
++        QSaveFile file(QString::fromStdString(results_path.string()));
++#endif
++        const auto data = nlohmann::json({
++            { "complete", complete },
++            { "valid", valid },
++            { "devices", results },
++        }).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
++        if(!file.open(QIODevice::WriteOnly) ||
++           file.write(data.data(), static_cast<qint64>(data.size())) != static_cast<qint64>(data.size()) ||
++           !file.commit())
++        {
++            LOG_ERROR("[Skydimo bridge] Could not publish hardware probe information");
++        }
++    }
++
++private:
++    const filesystem::path results_path;
++    bool managed = false;
++    bool valid = false;
++    nlohmann::json excluded;
++    nlohmann::json results = nlohmann::json::array();
++};

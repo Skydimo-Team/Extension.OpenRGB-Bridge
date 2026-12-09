@@ -21,6 +21,7 @@
     "rescanElapsed": "Rescanning hardware... {elapsed}s (found {found})",
     "rescanSyncFailed": "Rescan sync failed",
     "rescanStillInProgress": "Rescan still in progress, kept existing devices to avoid false removal",
+    "hardwareIsolationUnavailable": "Bridge writes to {device} are disabled. OpenRGB cannot release this device independently.",
     "launchFailed": "Failed to launch OpenRGB",
     "serverStartFailed": "OpenRGB server failed to start",
     "relaunchFailed": "Failed to relaunch OpenRGB",
