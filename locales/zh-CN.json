@@ -21,7 +21,6 @@
     "rescanElapsed": "正在重新扫描硬件... {elapsed}s（已发现 {found} 个）",
     "rescanSyncFailed": "重新扫描同步失败",
     "rescanStillInProgress": "重新扫描仍在进行，已保留现有设备以避免误移除",
-    "hardwareIsolationUnavailable": "已停止通过桥接向 {device} 写入。OpenRGB 无法单独释放此设备。",
     "launchFailed": "启动 OpenRGB 失败",
     "serverStartFailed": "OpenRGB 服务器启动失败",
     "relaunchFailed": "重新启动 OpenRGB 失败",

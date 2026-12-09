@@ -46,17 +46,32 @@ local pending_device_list_update = false
 local openrgb_process = nil     -- Process handle for the bundled OpenRGB instance
 local sync_devices              -- Forward declaration (used by connect_and_sync)
 local disconnect                -- Forward declaration (used by connect_and_sync)
-local send_connection_status
 
-local ownership = require("ownership")
+local disabled_devices = {}     -- set of device identity strings (vendor|name|serial)
 local conflict_rules = {}       -- "vid" -> { processes = { ... }, troubleshooting_url = string? }
+local DISABLED_FILE = "disabled_devices.json"
 local CONFLICTING_EXE_FILE = "conflicting_exe.csv"
 local RESOURCE_DIR = ext.resource_dir or ext.data_dir
-local pending_policy_restart = false
-local rescan_pending = false
 
 local function trim(value)
     return tostring(value or ""):match("^%s*(.-)%s*$")
+end
+
+local function load_disabled_devices()
+    local path = ext.data_dir .. "/" .. DISABLED_FILE
+    local f = io.open(path, "r")
+    if not f then return end
+    local raw = f:read("*a")
+    f:close()
+    local ok, list = pcall(ext.json_decode, raw)
+    if ok and type(list) == "table" then
+        disabled_devices = {}
+        for _, port in ipairs(list) do
+            if type(port) == "string" then
+                disabled_devices[port] = true
+            end
+        end
+    end
 end
 
 local function parse_csv_line(line)
@@ -234,6 +249,20 @@ local function load_conflict_rules()
     end
 end
 
+local function save_disabled_devices()
+    local list = {}
+    for port in pairs(disabled_devices) do
+        list[#list + 1] = port
+    end
+    table.sort(list)
+    local path = ext.data_dir .. "/" .. DISABLED_FILE
+    local f = io.open(path, "w")
+    if f then
+        f:write(ext.json_encode(list))
+        f:close()
+    end
+end
+
 -------------------------------------------------------------------
 -- Helpers
 -------------------------------------------------------------------
@@ -301,12 +330,6 @@ end
 -------------------------------------------------------------------
 
 local function launch_openrgb()
-    local configured, config_err = pcall(ownership.prepare_server)
-    if not configured then
-        ext.error("Failed to configure OpenRGB hardware detection: " .. tostring(config_err))
-        return false
-    end
-
     local exe_path = RESOURCE_DIR .. "/OpenRGB/OpenRGB.exe"
     local work_dir = RESOURCE_DIR .. "/OpenRGB"
 
@@ -314,7 +337,6 @@ local function launch_openrgb()
     local ok, handle = pcall(ext.spawn_process, exe_path, {
         "--server",
         "--noautoconnect",
-        "--config", ext.data_dir,
         "--server-host", OPENRGB_HOST,
         "--server-port", tostring(OPENRGB_PORT),
     }, {
@@ -341,14 +363,9 @@ end
 local function kill_openrgb()
     if openrgb_process then
         ext.log("Killing OpenRGB process")
-        local ok, err = pcall(ext.kill_process, openrgb_process)
-        if not ok then
-            ext.error("Failed to stop OpenRGB: " .. tostring(err))
-            return false
-        end
+        pcall(ext.kill_process, openrgb_process)
         openrgb_process = nil
     end
-    return true
 end
 
 local function wait_for_openrgb_server(max_attempts, delay_ms)
@@ -375,17 +392,9 @@ local function wait_for_openrgb_server(max_attempts, delay_ms)
         if ok then
             -- Server is accepting connections, close this test connection
             pcall(tcp.close, handle)
-            local valid, probes = pcall(ownership.read_probe_results)
-            if not valid then
-                ext.dismiss_persistent("openrgb-startup")
-                ext.error(tostring(probes))
-                return false
-            end
-            if probes then
-                ext.dismiss_persistent("openrgb-startup")
-                ext.log("OpenRGB server ready after " .. attempt .. " attempt(s)")
-                return true
-            end
+            ext.dismiss_persistent("openrgb-startup")
+            ext.log("OpenRGB server ready after " .. attempt .. " attempt(s)")
+            return true
         end
 
         -- Update notification with elapsed time
@@ -518,60 +527,17 @@ local function make_controller_port(dev_idx, info)
     return "openrgb://" .. OPENRGB_HOST .. ":" .. OPENRGB_PORT .. "/" .. identifier
 end
 
+--- Build a stable identity key for a device based on vendor + name + serial.
+local function make_device_identity(info)
+    local vendor = tostring(info.vendor or "")
+    local name   = tostring(info.name or "")
+    local serial = tostring(info.serial or "")
+    return vendor .. "|" .. name .. "|" .. serial
+end
+
 local function strip_protocol_prefix(location)
     -- OpenRGB controllers prepend protocol prefixes like "HID: ", "USB: ", "I2C: "
     return location:match("^%a+:%s*(.+)") or location
-end
-
-local function physical_device_path(path)
-    local location = strip_protocol_prefix(path or ""):lower()
-    -- Windows HID collection paths can differ for drivers of the same
-    -- USB interface. Their interface and instance identifiers are shared.
-    local interface, instance, class = location:match("^(.-)&col%x%x#([^#]+)(#.*)$")
-    if interface then
-        return interface .. "#" .. instance:gsub("&%x%x%x%x$", "") .. class
-    end
-    return location
-end
-
-local function find_direct_device(location)
-    for _, device in ipairs(ext.get_devices()) do
-        if physical_device_path(device.device_path) == location or physical_device_path(device.port) == location then
-            return device
-        end
-    end
-end
-
-local function recover_native_controller(record, discover_missing)
-    local location = physical_device_path(record.info.location)
-    if location == "" then return end
-    local device = find_direct_device(location)
-    if not device and discover_missing then
-        ext.scan_devices()
-        ext.sleep(1500)
-        device = find_direct_device(location)
-    end
-    if device and not device.disabled and device.power and not device.power.effective_is_off
-        and device.mode and not device.mode.effective_is_paused
-        and device.runtime_stats and device.runtime_stats.device_fps == 0
-    then
-        -- A failed write can stop the runner before OpenRGB releases the
-        -- device. Reload only the driver that is already bound to it.
-        local id = device.active_controller_id
-        if id and id ~= "" then
-            ext.set_controller_plugins_enabled({ id }, false)
-            ext.set_controller_plugins_enabled({ id }, true)
-        end
-    end
-end
-
-local function recover_excluded_hardware()
-    for _, record in pairs(ownership.records()) do
-        if ownership.hardware_excluded(record) then
-            local ok, err = pcall(recover_native_controller, record, false)
-            if not ok then ext.warn("Could not recover the direct controller: " .. tostring(err)) end
-        end
-    end
 end
 
 local function make_device_path(dev_idx, info)
@@ -612,8 +578,8 @@ local function register_device(dev_idx, info)
     local conflict_rule = conflict_rule_for_device_path(device_path)
 
     -- Skip registration if device is disabled (by identity: vendor|name|serial)
-    local identity = ownership.disabled_identity(info)
-    if identity then
+    local identity = make_device_identity(info)
+    if disabled_devices[identity] then
         devices[controller_port] = {
             dev_idx = dev_idx,
             info = info,
@@ -880,7 +846,7 @@ end
 
 local ZONE_TYPE_NAMES = { [0] = "single", [1] = "linear", [2] = "matrix" }
 
-send_connection_status = function()
+local function send_connection_status()
     pcall(ext.page_emit, {
         type = "connection_status",
         connected = conn ~= nil,
@@ -889,8 +855,8 @@ end
 
 local function send_devices_snapshot()
     local device_list = {}
-    local visible_identities = {}
-    local function append_device(port, info, device_path, dev_idx, disabled)
+    for port, entry in pairs(devices) do
+        local info = entry.info or {}
         local zones = {}
         for _, z in ipairs(info.zones or {}) do
             zones[#zones + 1] = {
@@ -904,10 +870,11 @@ local function send_devices_snapshot()
                 matrix_height = z.matrix_height,
             }
         end
+        local identity = make_device_identity(info)
         device_list[#device_list + 1] = {
             controller_port = port,
-            device_path = device_path or "",
-            dev_idx = dev_idx,
+            device_path = entry.device_path or "",
+            dev_idx = entry.dev_idx or -1,
             name = info.name or "Unknown",
             vendor = info.vendor or "",
             description = info.description or "",
@@ -917,20 +884,9 @@ local function send_devices_snapshot()
             device_type_id = info.device_type_id or -1,
             num_leds = info.num_leds or 0,
             zones = zones,
-            disabled = disabled,
-            registered = not disabled,
+            disabled = disabled_devices[identity] == true,
+            registered = not (disabled_devices[identity] == true),
         }
-    end
-
-    for port, entry in pairs(devices) do
-        local identity = ownership.disabled_identity(entry.info)
-        if identity then visible_identities[identity] = true end
-        append_device(port, entry.info, entry.device_path, entry.dev_idx, identity ~= nil)
-    end
-    for identity, record in pairs(ownership.records()) do
-        if record.info and not visible_identities[identity] then
-            append_device("openrgb-disabled://" .. identity, record.info, "", -1, true)
-        end
     end
 
     -- Sort by dev_idx for stable ordering
@@ -982,25 +938,17 @@ sync_devices = function(allow_follow_up, prune_missing, silent)
 
     local synced = 0
     local discovered_ports = {}
-    local probes = ownership.read_probe_results()
     for _, controller_port in ipairs(fetched_order) do
         local entry = fetched[controller_port]
         discovered_ports[controller_port] = true
 
-        if probes and ownership.bind_legacy_disable(entry.info, probes) then
-            pending_policy_restart = true
-        end
-
-        -- A disabled controller must receive neither mode nor LED writes.
-        if not ownership.disabled_identity(entry.info) then
-            send_packet(proto.build_set_custom_mode(entry.dev_idx))
-        end
+        -- Best effort: ask OpenRGB to switch this controller into direct mode.
+        send_packet(proto.build_set_custom_mode(entry.dev_idx))
 
         -- Re-register only when topology changed; otherwise update cache in-place.
         local existing = devices[controller_port]
         if existing then
             local layout_changed = not same_device_layout(existing.info, entry.info)
-                or (existing.disabled == true) ~= (ownership.disabled_identity(entry.info) ~= nil)
             existing.dev_idx = entry.dev_idx
             existing.info = entry.info
             existing.device_path = make_device_path(entry.dev_idx, entry.info)
@@ -1093,7 +1041,6 @@ disconnect = function()
     unregister_all_devices()
     server_protocol = 0
     pending_device_list_update = false
-    rescan_pending = false
     pcall(send_connection_status)
 end
 
@@ -1104,7 +1051,6 @@ end
 --- Ask OpenRGB to rescan hardware, then poll-sync until device list stabilizes.
 local function request_rescan_and_sync()
     notify_persistent_i18n("openrgb-rescan", "notifications.rescanningHardware")
-    ownership.invalidate_probe_results()
 
     -- Send the rescan request. This has no direct reply; instead OpenRGB
     -- will asynchronously send DEVICE_LIST_UPDATED when the scan finishes.
@@ -1114,36 +1060,53 @@ local function request_rescan_and_sync()
         notify_i18n("notifications.rescanRequestFailed", "error")
         return false
     end
-    rescan_pending = true
 
     ext.log("Sent REQUEST_RESCAN_DEVICES, polling for updated controller list...")
 
+    local had_existing_devices = #registered_ports > 0
     local poll_ms = 1000
     local elapsed_ms = 0
+    local latest_count = -1
 
-    while elapsed_ms < RESCAN_TIMEOUT_MS and not ownership.read_probe_results() do
+    while elapsed_ms < RESCAN_TIMEOUT_MS do
+        local ok, stats_or_err = pcall(sync_devices, false, false, true)
+        if ok then
+            latest_count = tonumber(stats_or_err.count) or 0
+            ext.log("Rescan poll: OpenRGB currently reports " .. tostring(latest_count) .. " controller(s)")
+            -- During OpenRGB detection, controller list may transiently become 0.
+            -- Wait for at least one controller before finalizing and pruning stale devices.
+            if latest_count > 0 then
+                break
+            end
+        else
+            ext.warn("Rescan poll sync failed: " .. tostring(stats_or_err))
+        end
+
         ext.sleep(poll_ms)
         elapsed_ms = elapsed_ms + poll_ms
+        local secs = math.floor(elapsed_ms / 1000)
         notify_persistent_i18n("openrgb-rescan", "notifications.rescanElapsed", {
-            elapsed = math.floor(elapsed_ms / 1000),
-            found = "0",
+            elapsed = secs,
+            found = tostring(math.max(0, latest_count)),
         })
     end
 
-    if not ownership.read_probe_results() then
-        ext.dismiss_persistent("openrgb-rescan")
-        notify_i18n("notifications.rescanStillInProgress", "warning")
-        return false
+    local allow_prune = (latest_count > 0) or (not had_existing_devices)
+    if not allow_prune then
+        ext.warn("Rescan timed out with 0 controllers; keeping existing mapped devices")
     end
 
-    local ok, err = pcall(sync_devices)
+    local ok, err = pcall(sync_devices, true, allow_prune, false)
     ext.dismiss_persistent("openrgb-rescan")
     if not ok then
         ext.warn("Post-rescan sync failed: " .. tostring(err))
         notify_i18n("notifications.rescanSyncFailed", "error")
         return false
     end
-    rescan_pending = false
+
+    if not allow_prune then
+        notify_i18n("notifications.rescanStillInProgress", "warning")
+    end
 
     return true
 end
@@ -1154,44 +1117,27 @@ end
 
 local P = {}
 
-local function start_openrgb(launch_failed, startup_failed)
-    if not launch_openrgb() then
-        notify_i18n(launch_failed, "error")
-        return false
-    end
-    if not wait_for_openrgb_server(30, 1000) then
-        notify_i18n(startup_failed, "error")
-        kill_openrgb()
-        return false
-    end
-    return true
-end
-
-local function restart_and_sync()
-    disconnect()
-    if kill_openrgb() and start_openrgb("notifications.relaunchFailed", "notifications.serverRestartFailed") then
-        return connect_and_sync()
-    end
-    return false
-end
-
-local function apply_discovered_exclusions()
-    if pending_policy_restart then
-        pending_policy_restart = false
-        restart_and_sync()
-    end
-end
-
 function P.on_start()
-    ownership.load()
+    load_disabled_devices()
     load_conflict_rules()
     ext.log("OpenRGB Bridge extension starting")
-    if start_openrgb("notifications.launchFailed", "notifications.serverStartFailed") then
-        if not connect_and_sync() then
-            ext.warn("Initial connection failed, will retry on scan")
-        end
-        apply_discovered_exclusions()
-        recover_excluded_hardware()
+
+    -- Launch the bundled OpenRGB in server mode
+    if not launch_openrgb() then
+        notify_i18n("notifications.launchFailed", "error")
+        return
+    end
+
+    -- Wait for the server to become available
+    if not wait_for_openrgb_server(30, 1000) then
+        notify_i18n("notifications.serverStartFailed", "error")
+        kill_openrgb()
+        return
+    end
+
+    -- Connect and sync devices
+    if not connect_and_sync() then
+        ext.warn("Initial connection failed, will retry on scan")
     end
 end
 
@@ -1203,9 +1149,18 @@ end
 
 function P.on_scan_devices()
     -- Ensure the OpenRGB process is alive; restart if it died
-    if not is_openrgb_alive() then
+    if openrgb_process and not is_openrgb_alive() then
+        ext.warn("OpenRGB process died, restarting...")
         disconnect()
-        if not kill_openrgb() or not start_openrgb("notifications.relaunchFailed", "notifications.serverRestartFailed") then
+        openrgb_process = nil
+
+        if not launch_openrgb() then
+            notify_i18n("notifications.relaunchFailed", "error")
+            return
+        end
+        if not wait_for_openrgb_server(30, 1000) then
+            notify_i18n("notifications.serverRestartFailed", "error")
+            kill_openrgb()
             return
         end
     end
@@ -1219,16 +1174,12 @@ function P.on_scan_devices()
             disconnect()
             -- Fall through to reconnect below
         else
-            apply_discovered_exclusions()
-            recover_excluded_hardware()
             return
         end
     end
 
     -- Not connected: establish connection and sync
     connect_and_sync()
-    apply_discovered_exclusions()
-    recover_excluded_hardware()
 end
 
 function P.on_devices_changed(_devices)
@@ -1237,7 +1188,7 @@ end
 
 function P.on_device_frame(port, outputs)
     local device = devices[port]
-    if not device or device.disabled or not conn or rescan_pending then return end
+    if not device or not conn then return end
 
     local dev_idx = device.dev_idx
 
@@ -1306,12 +1257,6 @@ function P.on_page_message(msg)
     local msg_type = msg.type
 
     if msg_type == "bootstrap" then
-        if conn and rescan_pending and ownership.read_probe_results() then
-            sync_devices()
-            rescan_pending = false
-            apply_discovered_exclusions()
-            recover_excluded_hardware()
-        end
         send_devices_snapshot()
         send_connection_status()
 
@@ -1320,34 +1265,19 @@ function P.on_page_message(msg)
         if type(port) ~= "string" then return end
 
         local entry = devices[port]
-        local disabled = msg.disabled
-        if type(disabled) ~= "boolean" then disabled = entry ~= nil and not entry.disabled end
-        local ok, changed, record, hardware_changed = pcall(ownership.set_disabled, port, entry and entry.info, disabled)
-        if not ok then
-            ext.error("Failed to save OpenRGB bridge device settings: " .. tostring(changed))
-            send_devices_snapshot()
-            return
-        end
-        if not changed then return end
+        if not entry or not entry.info then return end
+        local identity = make_device_identity(entry.info)
 
-        if hardware_changed then
-            -- Restart to close the existing HID handles and apply the
-            -- exclusion before OpenRGB probes hardware again.
-            if restart_and_sync() then
-                apply_discovered_exclusions()
-                if disabled then
-                    local recovered, err = pcall(recover_native_controller, record, true)
-                    if not recovered then ext.warn("Could not recover the direct controller: " .. tostring(err)) end
-                    recover_excluded_hardware()
-                end
-            end
-        elseif entry and not disabled then
+        if disabled_devices[identity] then
+            -- Enable: remove from disabled list, re-register if we have info
+            disabled_devices[identity] = nil
+            save_disabled_devices()
             entry.disabled = nil
-            send_packet(proto.build_set_custom_mode(entry.dev_idx))
             register_device(entry.dev_idx, entry.info)
-        elseif entry then
-            ext.warn("OpenRGB has no independent hardware probe for this controller: " .. entry.info.name)
-            notify_i18n("notifications.hardwareIsolationUnavailable", "warning", { device = entry.info.name })
+        else
+            -- Disable: add to disabled list, unregister
+            disabled_devices[identity] = true
+            save_disabled_devices()
             entry.disabled = true
             pcall(ext.remove_extension_device, port)
             -- Remove from registered_ports list
@@ -1364,9 +1294,6 @@ function P.on_page_message(msg)
         local ok, err = pcall(request_rescan_and_sync)
         if not ok then
             ext.warn("Page-requested rescan failed: " .. tostring(err))
-        else
-            apply_discovered_exclusions()
-            recover_excluded_hardware()
         end
     end
 end
