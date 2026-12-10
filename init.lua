@@ -47,9 +47,11 @@ local openrgb_process = nil     -- Process handle for the bundled OpenRGB instan
 local sync_devices              -- Forward declaration (used by connect_and_sync)
 local disconnect                -- Forward declaration (used by connect_and_sync)
 
-local disabled_devices = {}     -- set of device identity strings (vendor|name|serial)
+local disabled_devices = {}     -- set of saved device identities
 local conflict_rules = {}       -- "vid" -> { processes = { ... }, troubleshooting_url = string? }
 local DISABLED_FILE = "disabled_devices.json"
+local POLICY_FILE = ext.data_dir .. "/SkydimoControllerPolicy.json"
+local policy_revision = 0
 local CONFLICTING_EXE_FILE = "conflicting_exe.csv"
 local RESOURCE_DIR = ext.resource_dir or ext.data_dir
 
@@ -69,6 +71,8 @@ local function load_disabled_devices()
         for _, port in ipairs(list) do
             if type(port) == "string" then
                 disabled_devices[port] = true
+            elseif type(port) == "table" and type(port.identity) == "string" then
+                disabled_devices[port.identity] = port
             end
         end
     end
@@ -249,18 +253,55 @@ local function load_conflict_rules()
     end
 end
 
+local function write_json(path, value)
+    local raw = next(value) and ext.json_encode(value) or "[]"
+    local file = assert(io.open(path, "wb"))
+    local written, err = file:write(raw)
+    local closed, close_error = file:close()
+    assert(written and closed, err or close_error)
+end
+
 local function save_disabled_devices()
+    local keys = {}
+    for key in pairs(disabled_devices) do keys[#keys + 1] = key end
+    table.sort(keys)
     local list = {}
-    for port in pairs(disabled_devices) do
-        list[#list + 1] = port
+    for i, key in ipairs(keys) do
+        local record = disabled_devices[key]
+        list[i] = record == true and key or record
     end
-    table.sort(list)
-    local path = ext.data_dir .. "/" .. DISABLED_FILE
-    local f = io.open(path, "w")
-    if f then
-        f:write(ext.json_encode(list))
-        f:close()
+    write_json(ext.data_dir .. "/" .. DISABLED_FILE, list)
+end
+
+local function write_controller_policy()
+    policy_revision = policy_revision + 1
+    local revision = tostring(os.time()) .. "-" .. tostring(policy_revision)
+    local keys = {}
+    for key in pairs(disabled_devices) do keys[#keys + 1] = key end
+    table.sort(keys)
+    -- An empty Lua table would otherwise serialize as a JSON object.
+    if #keys == 0 then
+        local file = assert(io.open(POLICY_FILE, "wb"))
+        local written, err = file:write('{"revision":' .. ext.json_encode(revision) .. ',"disabled":[]}')
+        local closed, close_error = file:close()
+        assert(written and closed, err or close_error)
+    else
+        write_json(POLICY_FILE, { revision = revision, disabled = keys })
     end
+    return revision
+end
+
+local function wait_for_controller_policy(revision)
+    for _ = 1, RESCAN_TIMEOUT_MS / 100 do
+        local file = io.open(POLICY_FILE .. ".applied", "rb")
+        if file then
+            local applied = file:read("*a")
+            file:close()
+            if applied == revision then return true end
+        end
+        ext.sleep(100)
+    end
+    return false
 end
 
 -------------------------------------------------------------------
@@ -298,7 +339,7 @@ local function send_and_recv(packet, expected_pkt_id, expected_dev_idx)
     -- OpenRGB may send async notifications (e.g. DEVICE_LIST_UPDATED) while
     -- we are waiting for a command reply. Keep consuming until we see the
     -- expected response, or give up after a bounded number of packets.
-    for _ = 1, 16 do
+    for _ = 1, 512 do
         local header = recv_header()
         if not header then return nil, nil end
         local body = recv_body(header.pkt_size)
@@ -330,6 +371,7 @@ end
 -------------------------------------------------------------------
 
 local function launch_openrgb()
+    os.remove(POLICY_FILE .. ".applied")
     local exe_path = RESOURCE_DIR .. "/OpenRGB/OpenRGB.exe"
     local work_dir = RESOURCE_DIR .. "/OpenRGB"
 
@@ -337,6 +379,7 @@ local function launch_openrgb()
     local ok, handle = pcall(ext.spawn_process, exe_path, {
         "--server",
         "--noautoconnect",
+        "--skydimo-controller-policy", POLICY_FILE,
         "--server-host", OPENRGB_HOST,
         "--server-port", tostring(OPENRGB_PORT),
     }, {
@@ -448,7 +491,9 @@ end
 local function get_controller_count()
     local pkt = proto.build_request_controller_count()
     local header, body = send_and_recv(pkt, proto.REQUEST_CONTROLLER_COUNT, 0)
-    if not header or not body then return 0 end
+    if not header or not body or #body < 4 then
+        error("Could not read the OpenRGB controller count")
+    end
     return proto.unpack_u32(body, 1)
 end
 
@@ -527,12 +572,39 @@ local function make_controller_port(dev_idx, info)
     return "openrgb://" .. OPENRGB_HOST .. ":" .. OPENRGB_PORT .. "/" .. identifier
 end
 
---- Build a stable identity key for a device based on vendor + name + serial.
 local function make_device_identity(info)
     local vendor = tostring(info.vendor or "")
     local name   = tostring(info.name or "")
     local serial = tostring(info.serial or "")
-    return vendor .. "|" .. name .. "|" .. serial
+    local identity = vendor .. "|" .. name .. "|" .. serial
+    if serial == "" and info.location and info.location ~= "" then
+        local location = info.location
+        -- Windows can report another HID collection on the same USB interface.
+        local interface, instance = location:lower():match(
+            "(vid_%x%x%x%x&pid_%x%x%x%x&mi_%x%x)&col%x%x#([^#]+)#"
+        )
+        local parent = instance and instance:match("^(.*)&%x%x%x%x$")
+        if parent then
+            location = interface .. "#" .. parent
+        end
+        return identity .. "|" .. location, identity
+    end
+    return identity
+end
+
+local function disabled_key(info)
+    local identity, legacy = make_device_identity(info)
+    if disabled_devices[identity] then return identity end
+    local raw_location_key = legacy and legacy .. "|" .. info.location
+    if raw_location_key and disabled_devices[raw_location_key] then return raw_location_key end
+    if legacy and disabled_devices[legacy] then return legacy end
+end
+
+local function update_device_mode(dev_idx, disabled)
+    -- SDK v5 indices can change during enumeration. Wait for the next sync.
+    if not disabled and not pending_device_list_update then
+        send_packet(proto.build_set_custom_mode(dev_idx))
+    end
 end
 
 local function strip_protocol_prefix(location)
@@ -577,9 +649,8 @@ local function register_device(dev_idx, info)
     local device_path = make_device_path(dev_idx, info)
     local conflict_rule = conflict_rule_for_device_path(device_path)
 
-    -- Skip registration if device is disabled (by identity: vendor|name|serial)
-    local identity = make_device_identity(info)
-    if disabled_devices[identity] then
+    local identity = disabled_key(info)
+    if identity then
         devices[controller_port] = {
             dev_idx = dev_idx,
             info = info,
@@ -815,11 +886,12 @@ local function same_device_layout(lhs, rhs)
 end
 
 local function remove_registered_device(controller_port)
-    if not devices[controller_port] then
-        return
-    end
-    pcall(ext.remove_extension_device, controller_port)
+    local entry = devices[controller_port]
+    if not entry then return end
     devices[controller_port] = nil
+    if not entry.disabled then
+        pcall(ext.remove_extension_device, controller_port)
+    end
     for idx, p in ipairs(registered_ports) do
         if p == controller_port then
             table.remove(registered_ports, idx)
@@ -855,8 +927,11 @@ end
 
 local function send_devices_snapshot()
     local device_list = {}
+    local visible_disabled = {}
     for port, entry in pairs(devices) do
         local info = entry.info or {}
+        local key = disabled_key(info)
+        if key then visible_disabled[key] = true end
         local zones = {}
         for _, z in ipairs(info.zones or {}) do
             zones[#zones + 1] = {
@@ -870,7 +945,6 @@ local function send_devices_snapshot()
                 matrix_height = z.matrix_height,
             }
         end
-        local identity = make_device_identity(info)
         device_list[#device_list + 1] = {
             controller_port = port,
             device_path = entry.device_path or "",
@@ -884,13 +958,34 @@ local function send_devices_snapshot()
             device_type_id = info.device_type_id or -1,
             num_leds = info.num_leds or 0,
             zones = zones,
-            disabled = disabled_devices[identity] == true,
-            registered = not (disabled_devices[identity] == true),
+            disabled = entry.disabled == true,
+            registered = not entry.disabled,
         }
     end
 
-    -- Sort by dev_idx for stable ordering
-    table.sort(device_list, function(a, b) return a.dev_idx < b.dev_idx end)
+    -- Released devices are absent from OpenRGB. Keep their individual switch
+    -- available by showing the saved description.
+    for key, record in pairs(disabled_devices) do
+        if not visible_disabled[key] then
+            local vendor, name = key:match("^([^|]*)|([^|]*)|")
+            local row = record == true and {
+                name = name or key, vendor = vendor or "", device_type = "unknown",
+                device_type_id = -1, num_leds = 0, zones = {},
+            } or record
+            local saved = {}
+            for field, value in pairs(row) do saved[field] = value end
+            saved.controller_port = "openrgb-disabled://" .. key
+            saved.dev_idx = -1
+            saved.disabled = true
+            saved.registered = false
+            device_list[#device_list + 1] = saved
+        end
+    end
+
+    table.sort(device_list, function(a, b)
+        if a.dev_idx ~= b.dev_idx then return a.dev_idx < b.dev_idx end
+        return a.controller_port < b.controller_port
+    end)
 
     ext.page_emit({
         type = "devices_snapshot",
@@ -942,22 +1037,19 @@ sync_devices = function(allow_follow_up, prune_missing, silent)
         local entry = fetched[controller_port]
         discovered_ports[controller_port] = true
 
-        -- Best effort: ask OpenRGB to switch this controller into direct mode.
-        send_packet(proto.build_set_custom_mode(entry.dev_idx))
+        local disabled = disabled_key(entry.info) ~= nil
+        update_device_mode(entry.dev_idx, disabled)
 
-        -- Re-register only when topology changed; otherwise update cache in-place.
         local existing = devices[controller_port]
-        if existing then
-            local layout_changed = not same_device_layout(existing.info, entry.info)
+        if not existing or (existing.disabled == true) ~= disabled
+            or not same_device_layout(existing.info, entry.info)
+        then
+            remove_registered_device(controller_port)
+            register_device(entry.dev_idx, entry.info)
+        else
             existing.dev_idx = entry.dev_idx
             existing.info = entry.info
             existing.device_path = make_device_path(entry.dev_idx, entry.info)
-            if layout_changed then
-                remove_registered_device(controller_port)
-                register_device(entry.dev_idx, entry.info)
-            end
-        else
-            register_device(entry.dev_idx, entry.info)
         end
         synced = synced + 1
     end
@@ -965,7 +1057,7 @@ sync_devices = function(allow_follow_up, prune_missing, silent)
     local removed = 0
     if failures == 0 then
         local stale = {}
-        for _, controller_port in ipairs(registered_ports) do
+        for controller_port in pairs(devices) do
             if not discovered_ports[controller_port] then
                 stale[#stale + 1] = controller_port
             end
@@ -1048,67 +1140,25 @@ end
 -- Rescan
 -------------------------------------------------------------------
 
---- Ask OpenRGB to rescan hardware, then poll-sync until device list stabilizes.
+-- The managed server acknowledges after detection and controller cleanup are done.
 local function request_rescan_and_sync()
     notify_persistent_i18n("openrgb-rescan", "notifications.rescanningHardware")
-
-    -- Send the rescan request. This has no direct reply; instead OpenRGB
-    -- will asynchronously send DEVICE_LIST_UPDATED when the scan finishes.
-    local pkt = proto.build_request_rescan_devices()
-    if not send_packet(pkt) then
-        ext.dismiss_persistent("openrgb-rescan")
-        notify_i18n("notifications.rescanRequestFailed", "error")
-        return false
-    end
-
-    ext.log("Sent REQUEST_RESCAN_DEVICES, polling for updated controller list...")
-
-    local had_existing_devices = #registered_ports > 0
-    local poll_ms = 1000
-    local elapsed_ms = 0
-    local latest_count = -1
-
-    while elapsed_ms < RESCAN_TIMEOUT_MS do
-        local ok, stats_or_err = pcall(sync_devices, false, false, true)
-        if ok then
-            latest_count = tonumber(stats_or_err.count) or 0
-            ext.log("Rescan poll: OpenRGB currently reports " .. tostring(latest_count) .. " controller(s)")
-            -- During OpenRGB detection, controller list may transiently become 0.
-            -- Wait for at least one controller before finalizing and pruning stale devices.
-            if latest_count > 0 then
-                break
-            end
-        else
-            ext.warn("Rescan poll sync failed: " .. tostring(stats_or_err))
+    local ok, result = pcall(function()
+        local revision = write_controller_policy()
+        if not send_packet(proto.build_request_rescan_devices()) then
+            notify_i18n("notifications.rescanRequestFailed", "error")
+            return false
         end
-
-        ext.sleep(poll_ms)
-        elapsed_ms = elapsed_ms + poll_ms
-        local secs = math.floor(elapsed_ms / 1000)
-        notify_persistent_i18n("openrgb-rescan", "notifications.rescanElapsed", {
-            elapsed = secs,
-            found = tostring(math.max(0, latest_count)),
-        })
-    end
-
-    local allow_prune = (latest_count > 0) or (not had_existing_devices)
-    if not allow_prune then
-        ext.warn("Rescan timed out with 0 controllers; keeping existing mapped devices")
-    end
-
-    local ok, err = pcall(sync_devices, true, allow_prune, false)
+        if not wait_for_controller_policy(revision) then
+            notify_i18n("notifications.rescanStillInProgress", "warning")
+            return false
+        end
+        sync_devices()
+        return true
+    end)
     ext.dismiss_persistent("openrgb-rescan")
-    if not ok then
-        ext.warn("Post-rescan sync failed: " .. tostring(err))
-        notify_i18n("notifications.rescanSyncFailed", "error")
-        return false
-    end
-
-    if not allow_prune then
-        notify_i18n("notifications.rescanStillInProgress", "warning")
-    end
-
-    return true
+    if not ok then error(result) end
+    return result
 end
 
 -------------------------------------------------------------------
@@ -1122,7 +1172,8 @@ function P.on_start()
     load_conflict_rules()
     ext.log("OpenRGB Bridge extension starting")
 
-    -- Launch the bundled OpenRGB in server mode
+    -- Launch only after the persisted exclusion policy is available.
+    local revision = write_controller_policy()
     if not launch_openrgb() then
         notify_i18n("notifications.launchFailed", "error")
         return
@@ -1133,6 +1184,10 @@ function P.on_start()
         notify_i18n("notifications.serverStartFailed", "error")
         kill_openrgb()
         return
+    end
+
+    if not wait_for_controller_policy(revision) then
+        notify_i18n("notifications.rescanStillInProgress", "warning")
     end
 
     -- Connect and sync devices
@@ -1154,6 +1209,7 @@ function P.on_scan_devices()
         disconnect()
         openrgb_process = nil
 
+        local revision = write_controller_policy()
         if not launch_openrgb() then
             notify_i18n("notifications.relaunchFailed", "error")
             return
@@ -1162,6 +1218,9 @@ function P.on_scan_devices()
             notify_i18n("notifications.serverRestartFailed", "error")
             kill_openrgb()
             return
+        end
+        if not wait_for_controller_policy(revision) then
+            notify_i18n("notifications.rescanStillInProgress", "warning")
         end
     end
 
@@ -1188,7 +1247,7 @@ end
 
 function P.on_device_frame(port, outputs)
     local device = devices[port]
-    if not device or not conn then return end
+    if not device or device.disabled or not conn or pending_device_list_update then return end
 
     local dev_idx = device.dev_idx
 
@@ -1265,28 +1324,61 @@ function P.on_page_message(msg)
         if type(port) ~= "string" then return end
 
         local entry = devices[port]
-        if not entry or not entry.info then return end
-        local identity = make_device_identity(entry.info)
+        local saved_key = entry and disabled_key(entry.info) or port:match("^openrgb%-disabled://(.+)$")
+        if not entry and not (saved_key and disabled_devices[saved_key]) then return end
+        local disabled = msg.disabled
+        if type(disabled) ~= "boolean" then disabled = not saved_key end
+        if disabled == (saved_key ~= nil) then return end
 
-        if disabled_devices[identity] then
-            -- Enable: remove from disabled list, re-register if we have info
-            disabled_devices[identity] = nil
-            save_disabled_devices()
-            entry.disabled = nil
-            register_device(entry.dev_idx, entry.info)
-        else
-            -- Disable: add to disabled list, unregister
-            disabled_devices[identity] = true
-            save_disabled_devices()
-            entry.disabled = true
-            pcall(ext.remove_extension_device, port)
-            -- Remove from registered_ports list
-            for idx, p in ipairs(registered_ports) do
-                if p == port then
-                    table.remove(registered_ports, idx)
-                    break
-                end
+        local key = saved_key or make_device_identity(entry.info)
+        local previous = disabled_devices[key]
+        if disabled then
+            local info = entry.info
+            local zones = {}
+            for _, zone in ipairs(info.zones or {}) do
+                zones[#zones + 1] = {
+                    name = zone.name,
+                    zone_type = ZONE_TYPE_NAMES[zone.zone_type] or "unknown",
+                    zone_type_id = zone.zone_type,
+                    leds_count = zone.leds_count,
+                    leds_min = zone.leds_min,
+                    leds_max = zone.leds_max,
+                    matrix_width = zone.matrix_width,
+                    matrix_height = zone.matrix_height,
+                }
             end
+            disabled_devices[key] = {
+                identity = key,
+                name = info.name,
+                vendor = info.vendor,
+                description = info.description,
+                serial = info.serial,
+                location = info.location,
+                device_type = info.device_type,
+                device_type_id = info.device_type_id,
+                num_leds = info.num_leds,
+                zones = zones,
+            }
+        else
+            disabled_devices[key] = nil
+        end
+        local saved, save_error = pcall(save_disabled_devices)
+        if not saved then
+            disabled_devices[key] = previous
+            ext.error("Could not save the OpenRGB device preference: " .. tostring(save_error))
+            return
+        end
+
+        if disabled then
+            remove_registered_device(port)
+            entry.disabled = true
+            devices[port] = entry
+        end
+
+        local ok, err = pcall(request_rescan_and_sync)
+        if not ok then
+            ext.warn("Could not apply the OpenRGB controller policy: " .. tostring(err))
+            notify_i18n("notifications.rescanSyncFailed", "error")
         end
         send_devices_snapshot()
 

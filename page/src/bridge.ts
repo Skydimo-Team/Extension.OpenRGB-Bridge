@@ -33,11 +33,16 @@ export const PAGE: ExtPageEnv = {
 
 function normalizeDevices(value: unknown): OpenRGBDevice[] {
   if (!Array.isArray(value)) return []
-  return value.filter((device): device is OpenRGBDevice => {
-    return !!device
-      && typeof device === 'object'
-      && typeof (device as OpenRGBDevice).name === 'string'
-  })
+  return value
+    .filter((device): device is OpenRGBDevice => {
+      return !!device
+        && typeof device === 'object'
+        && typeof (device as OpenRGBDevice).name === 'string'
+    })
+    .map((device) => ({
+      ...device,
+      zones: Array.isArray(device.zones) ? device.zones : [],
+    }))
 }
 
 class ExtensionBridge {

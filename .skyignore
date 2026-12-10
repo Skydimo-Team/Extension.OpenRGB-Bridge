@@ -12,3 +12,6 @@ page/*
 page/.*
 !page/dist/
 !page/dist/**
+
+tests/
+openrgb/
