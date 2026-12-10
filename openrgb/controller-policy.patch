@@ -1,0 +1,197 @@
+diff --git a/DetectionManager.cpp b/DetectionManager.cpp
+index 607a32f..fa4607a 100644
+--- a/DetectionManager.cpp
++++ b/DetectionManager.cpp
+@@ -13,6 +13,8 @@
+ #include <chrono>
+ #include <cctype>
+ #include <cstdio>
++#include <fstream>
++#include <regex>
+ #include <set>
+ #include "DetectionManager.h"
+ #include "JsonUtils.h"
+@@ -33,6 +35,98 @@
+ 
+ using namespace std::chrono_literals;
+ 
++namespace
++{
++    std::mutex bridge_policy_mutex;
++    filesystem::path bridge_policy_path;
++    std::set<std::string> bridge_exclusions;
++    std::string bridge_policy_revision;
++
++    // A Windows HID collection can change after rescan. The USB instance and
++    // interface remain part of the identity and distinguish different units.
++    std::string BridgeControllerLocation(const std::string& location)
++    {
++#ifdef _WIN32
++        static const std::regex collection(
++            "(vid_[0-9a-f]{4}&pid_[0-9a-f]{4}&mi_[0-9a-f]{2})&col[0-9a-f]{2}#([^#]+)&[0-9a-f]{4}#",
++            std::regex::icase);
++        std::smatch match;
++        if(std::regex_search(location, match, collection))
++        {
++            std::string result = match[1].str() + "#" + match[2].str();
++            std::transform(result.begin(), result.end(), result.begin(), [](unsigned char c) {
++                return static_cast<char>(std::tolower(c));
++            });
++            return result;
++        }
++#endif
++        return location;
++    }
++
++    void BridgeLoadExclusions()
++    {
++        std::lock_guard<std::mutex> lock(bridge_policy_mutex);
++        if(bridge_policy_path.empty())
++        {
++            return;
++        }
++        bridge_policy_revision.clear();
++        std::ifstream file(bridge_policy_path, std::ios::binary);
++        try
++        {
++            const auto policy = json::parse(file);
++            auto keys = policy.at("disabled").get<std::set<std::string>>();
++            auto revision = policy.at("revision").get<std::string>();
++            bridge_exclusions = std::move(keys);
++            bridge_policy_revision = std::move(revision);
++        }
++        catch(const json::exception& error)
++        {
++            LOG_ERROR("[Skydimo] Invalid controller policy: %s", error.what());
++        }
++    }
++
++    bool BridgeExcludes(RGBController* controller)
++    {
++        std::lock_guard<std::mutex> lock(bridge_policy_mutex);
++        if(bridge_exclusions.empty())
++        {
++            return false;
++        }
++        const std::string serial = controller->GetSerial();
++        const std::string base = controller->GetVendor() + "|" + controller->GetName() + "|" + serial;
++        const std::string location = controller->GetLocation();
++        return bridge_exclusions.count(base) > 0 ||
++            (serial.empty() && !location.empty() &&
++             (bridge_exclusions.count(base + "|" + location) > 0 ||
++              bridge_exclusions.count(base + "|" + BridgeControllerLocation(location)) > 0));
++    }
++
++    void BridgePublishAppliedRevision()
++    {
++        std::lock_guard<std::mutex> lock(bridge_policy_mutex);
++        if(bridge_policy_revision.empty())
++        {
++            return;
++        }
++        auto ack_path = bridge_policy_path;
++        ack_path += ".applied";
++        std::ofstream file(ack_path, std::ios::binary | std::ios::trunc);
++        file << bridge_policy_revision;
++        file.close();
++        if(!file)
++        {
++            LOG_ERROR("[Skydimo] Unable to acknowledge controller policy");
++        }
++    }
++}
++
++void DetectionManager::SetBridgeControllerPolicy(const filesystem::path& path)
++{
++    std::lock_guard<std::mutex> lock(bridge_policy_mutex);
++    bridge_policy_path = path;
++}
++
+ /*---------------------------------------------------------*\
+ | DetectionManager name for log entries                     |
+ \*---------------------------------------------------------*/
+@@ -473,6 +567,13 @@ void DetectionManager::RegisterRGBController(RGBController *rgb_controller, cons
+     \*-----------------------------------------------------*/
+     ResourceManager::get()->GetProfileManager()->LoadControllerConfiguration(rgb_controller);
+ 
++    if(BridgeExcludes(rgb_controller))
++    {
++        LOG_INFO("[Skydimo] Releasing disabled controller %s", rgb_controller->GetName().c_str());
++        delete rgb_controller;
++        return;
++    }
++
+     /*-----------------------------------------------------*\
+     | Load active profile for the new controller            |
+     \*-----------------------------------------------------*/
+@@ -865,6 +966,7 @@ void DetectionManager::BackgroundDetectDevices()
+     | Signal that detection is complete                     |
+     \*-----------------------------------------------------*/
+     SignalUpdate(DETECTIONMANAGER_UPDATE_REASON_DETECTION_COMPLETE);
++    BridgePublishAppliedRevision();
+ 
+     LOG_INFO("------------------------------------------------------");
+     LOG_INFO("|                Detection completed                 |");
+@@ -1758,6 +1860,7 @@ bool DetectionManager::ProcessPreDetection()
+     /*-----------------------------------------------------*\
+     | Process pre-detection hooks                           |
+     \*-----------------------------------------------------*/
++    BridgeLoadExclusions();
+     ProcessPreDetectionHooks();
+ 
+     /*-----------------------------------------------------*\
+diff --git a/DetectionManager.h b/DetectionManager.h
+index 90a6b0e..114de1c 100644
+--- a/DetectionManager.h
++++ b/DetectionManager.h
+@@ -22,6 +22,7 @@
+ #include <thread>
+ #include <vector>
+ #include <nlohmann/json.hpp>
++#include "filesystem.h"
+ #include "hidapi_wrapper.h"
+ #include "i2c_smbus.h"
+ #include "RGBController.h"
+@@ -145,6 +146,8 @@ public:
+     DetectionManager();
+     ~DetectionManager();
+ 
++    static void SetBridgeControllerPolicy(const filesystem::path& path);
++
+     /*-----------------------------------------------------*\
+     | DetectionManager Global Instance Accessor             |
+     \*-----------------------------------------------------*/
+diff --git a/cli.cpp b/cli.cpp
+index e7e6d61..fe2ab0e 100644
+--- a/cli.cpp
++++ b/cli.cpp
+@@ -1230,6 +1230,7 @@ int ProcessOptions(Options* options, std::vector<RGBController *>& rgb_controlle
+                   ||(option == "--server-host")
+                   ||(option == "--loglevel")
+                   ||(option == "--config")
++                  ||(option == "--skydimo-controller-policy")
+                   ||(option == "--client")
+ #ifdef __linux__
+                   ||(option == "--generate-udev-rules")
+@@ -1458,6 +1459,21 @@ unsigned int cli_pre_detection(int argc, char* argv[])
+         /*-------------------------------------------------*\
+         | --config                                          |
+         \*-------------------------------------------------*/
++        else if(option == "--skydimo-controller-policy")
++        {
++            if(arg_index + 1 >= argc)
++            {
++                LOG_ERROR("[CLI] Missing controller policy path");
++                print_help = true;
++                break;
++            }
++#ifdef _WIN32
++            DetectionManager::SetBridgeControllerPolicy(filesystem::path(argvw[++arg_index]));
++#else
++            DetectionManager::SetBridgeControllerPolicy(filesystem::path(argv[++arg_index]));
++#endif
++            cfg_args += 2;
++        }
+         else if(option == "--config")
+         {
+             cfg_args               += 2;
